@@ -4,6 +4,11 @@ Lightweight native **macOS menu bar system monitor** written in Swift for **Appl
 
 Monitor real-time **CPU, GPU, RAM, SSD Storage, Network Speed, and Thermal Sensors** directly from your macOS menu bar without `sudo` and using only ~15–25 MB of RAM.
 
+## Screenshots
+| Storage & Disk Audit | Thermal Sensors & Top Processes | Dashboard |
+| :---: | :---: | :---: |
+| <img src="assets/storage.jpg" width="260" alt="McBar Storage & Menu Bar"> | <img src="assets/temperature.jpg" width="260" alt="McBar Thermal Sensors"> | <img src="assets/dashboard.jpg" width="320" alt="McBar Dashboard"> |
+
 ## Highlights
 - **6 Independent Menu Bar Modules:** `TEMP`, `CPU`, `GPU`, `RAM`, SSD Storage (`F:` / `U:`), and Network Speed (`U:` / `D:`).
 - **3-Tier Color Alert Levels:** Automatic visual indicators across all modules — Normal, Warning (Yellow), and Critical (Red).
