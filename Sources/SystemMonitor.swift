@@ -365,13 +365,16 @@ final class SystemMonitor {
     func readTopCPU() -> [ProcessUsage] {
         guard let output = runQuickCommand("/bin/ps", ["-Aceo", "pid,pcpu,comm", "-r"]) else { return [] }
         let runningMap = runningAppsByPID()
+        let cores = Double(max(1, hardwareInfo.totalCores))
         var agg: [String: (val: Double, icon: NSImage?)] = [:]
         for line in output.split(separator: "\n").dropFirst() {
             let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
             guard parts.count == 3,
                   let pid = Int32(parts[0]),
-                  let pct = Double(String(parts[1]).replacingOccurrences(of: ",", with: ".")),
-                  pct > 0.0 else { continue }
+                  let rawPct = Double(String(parts[1]).replacingOccurrences(of: ",", with: ".")),
+                  rawPct > 0.0 else { continue }
+            let pct = rawPct / cores
+            guard pct >= 0.05 else { continue }
             let rawName = String(parts[2])
             let resolved = resolveAppInfo(pid: pid, fallbackName: rawName, runningMap: runningMap)
             let cur = agg[resolved.name]
@@ -603,7 +606,7 @@ final class SystemMonitor {
     }
 
     func readTopNetwork() -> [ProcessUsage] {
-        guard let output = runQuickCommand("/usr/bin/nettop", ["-P", "-L", "1", "-J", "bytes_in,bytes_out", "-x"]) else { return [] }
+        guard let output = runQuickCommand("/usr/bin/nettop", ["-t", "external", "-P", "-L", "1", "-J", "bytes_in,bytes_out", "-x"]) else { return [] }
         let runningMap = runningAppsByPID()
         var agg: [String: (val: UInt64, icon: NSImage?)] = [:]
         for line in output.split(separator: "\n").dropFirst() {

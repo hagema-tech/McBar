@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="McBar"
-VERSION="1.0.2"
+VERSION="1.0.3"
 BUILD_DIR="$ROOT_DIR/build"
 BUNDLE_DIR="$BUILD_DIR/$APP_NAME.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"

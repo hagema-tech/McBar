@@ -266,7 +266,7 @@ struct PopoverView: View {
             if state.metrics.ssdTemp > 0      { metricRow("SSD", String(format: "%.1f °C", state.metrics.ssdTemp)) }
             if state.metrics.batteryTemp > 0  { metricRow(state.t("Baterai", "Battery"), String(format: "%.1f °C", state.metrics.batteryTemp)) }
             if state.metrics.pmuTemp > 0      { metricRow("PMU", String(format: "%.1f °C", state.metrics.pmuTemp)) }
-            topProcessSection(title: state.t("Proses Aktif", "Active Processes"))
+            topProcessSection(title: state.t("Beban CPU", "CPU Load"))
         }
     }
 
@@ -300,7 +300,7 @@ struct PopoverView: View {
             metricRow("Renderer", String(format: "%.0f%%", state.metrics.gpuRenderer))
             metricRow("Tiler", String(format: "%.0f%%", state.metrics.gpuTiler))
             metricRow(state.t("Suhu", "Temperature"), String(format: "%.1f °C", state.metrics.gpuTemp))
-            topProcessSection(title: state.t("Proses GPU", "GPU Processes"))
+            topProcessSection(title: state.t("Waktu GPU", "GPU Time"))
         }
     }
 
@@ -324,7 +324,7 @@ struct PopoverView: View {
             metricRow(state.t("Memori Kernel", "Wired Memory"), String(format: "%.2f GB", wiredGB))
             metricRow(state.t("Terkompresi", "Compressed"), String(format: "%.2f GB", compGB))
             metricRow(state.t("Tersedia", "Available"), String(format: "%.2f GB", freeGB))
-            metricRow("Total", String(format: "%.0f GB", totalGB))
+            metricRow(state.t("Kapasitas", "Capacity"), String(format: "%.0f GB", totalGB))
             if state.metrics.swapTotalBytes > 0 {
                 metricRow("Swap", String(format: "%.2f GB", Double(state.metrics.swapUsedBytes) / 1_073_741_824.0))
             }
@@ -363,8 +363,8 @@ struct PopoverView: View {
             metricRow("Upload", MenuBarRenderer.formatSpeed(state.metrics.netUploadBps))
             metricRow("Download", MenuBarRenderer.formatSpeed(state.metrics.netDownloadBps))
             Divider()
-            metricRow("Total Upload", formatBytes(state.metrics.netTotalUpBytes))
-            metricRow("Total Download", formatBytes(state.metrics.netTotalDownBytes))
+            metricRow(state.t("Sesi Upload", "Session Upload"), formatBytes(state.metrics.netTotalUpBytes))
+            metricRow(state.t("Sesi Download", "Session Download"), formatBytes(state.metrics.netTotalDownBytes))
             metricRow(state.t("Antarmuka", "Interface"), state.metrics.netInterface)
             metricRow(state.t("IP Lokal", "Local IP"), state.metrics.netLocalIP)
             topProcessSection(title: state.t("Aktivitas Jaringan", "Network Activity"))
@@ -379,11 +379,28 @@ struct PopoverView: View {
         return rawPath
     }
 
+    private func totalLabel(for module: MenuBarModule, isScannedStorage: Bool) -> String {
+        switch module {
+        case .temp, .cpu:
+            return "Total CPU"
+        case .gpu:
+            return state.t("Total Waktu GPU", "Total GPU Time")
+        case .ram:
+            return state.t("Total Proses", "Processes Total")
+        case .disk:
+            return isScannedStorage
+                ? state.t("Total Terpindai", "Total Scanned")
+                : state.t("Total Aplikasi", "Total Applications")
+        case .net:
+            return state.t("Total Trafik", "Total Traffic")
+        }
+    }
+
     private func formattedTotal(for module: MenuBarModule, list: [ProcessUsage]) -> String {
         let sum = list.reduce(0.0) { $0 + $1.rawValue }
         switch module {
         case .temp, .cpu:
-            return String(format: "%.1f%%", sum)
+            return String(format: "%.1f%%", min(100.0, sum))
         case .gpu:
             if sum >= 3600 { return String(format: "%.1fh", sum / 3600.0) }
             if sum >= 60 { return String(format: "%.1fm", sum / 60.0) }
@@ -500,7 +517,11 @@ struct PopoverView: View {
             }
             .frame(height: state.showAllProcesses ? 300.0 : 220.0)
 
-            fixedTotalFooter(count: activeList.count, totalText: formattedTotal(for: .disk, list: activeList))
+            fixedTotalFooter(
+                label: totalLabel(for: .disk, isScannedStorage: true),
+                count: activeList.count,
+                totalText: formattedTotal(for: .disk, list: activeList)
+            )
         } else {
             let displayed = state.showAllProcesses
                 ? activeList
@@ -536,17 +557,22 @@ struct PopoverView: View {
             }
             .frame(height: max(22, listH))
 
-            fixedTotalFooter(count: activeList.count, totalText: formattedTotal(for: state.activeModule, list: activeList))
+            fixedTotalFooter(
+                label: totalLabel(for: state.activeModule, isScannedStorage: false),
+                count: activeList.count,
+                totalText: formattedTotal(for: state.activeModule, list: activeList)
+            )
         }
     }
 
-    private func fixedTotalFooter(count: Int, totalText: String) -> some View {
+    private func fixedTotalFooter(label: String, count: Int, totalText: String) -> some View {
         VStack(spacing: 6) {
             Divider()
             HStack(spacing: 6) {
-                Text("Total")
+                Text(label)
                     .font(state.uiFont(11, weight: .semibold))
                     .foregroundColor(.primary)
+                    .lineLimit(1)
                 Text("\(count)")
                     .font(state.monoFont(10.5, weight: .semibold))
                     .foregroundColor(.secondary)
