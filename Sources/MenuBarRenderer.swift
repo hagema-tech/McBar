@@ -26,15 +26,34 @@ enum AlertLevel {
     case warning
     case danger
 
-    func flameColor(isDarkMenuBar: Bool) -> NSColor {
+    func barGradientColors(isDarkMenuBar: Bool) -> [NSColor] {
         switch self {
-        case .normal:  return NSColor.clear
-        case .warning: return isDarkMenuBar
-            ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.14, alpha: 1.0)
-            : NSColor(calibratedRed: 0.90, green: 0.38, blue: 0.04, alpha: 1.0)
-        case .danger:  return isDarkMenuBar
-            ? NSColor(calibratedRed: 1.00, green: 0.27, blue: 0.23, alpha: 1.0)
-            : NSColor(calibratedRed: 0.86, green: 0.15, blue: 0.15, alpha: 1.0)
+        case .normal:
+            return []
+        case .warning:
+            return isDarkMenuBar
+                ? [
+                    NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.08, alpha: 1.0),
+                    NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.16, alpha: 1.0),
+                    NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.08, alpha: 1.0)
+                ]
+                : [
+                    NSColor(calibratedRed: 0.85, green: 0.34, blue: 0.03, alpha: 1.0),
+                    NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0),
+                    NSColor(calibratedRed: 0.85, green: 0.34, blue: 0.03, alpha: 1.0)
+                ]
+        case .danger:
+            return isDarkMenuBar
+                ? [
+                    NSColor(calibratedRed: 0.94, green: 0.15, blue: 0.15, alpha: 1.0),
+                    NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.12, alpha: 1.0),
+                    NSColor(calibratedRed: 0.94, green: 0.15, blue: 0.15, alpha: 1.0)
+                ]
+                : [
+                    NSColor(calibratedRed: 0.80, green: 0.09, blue: 0.09, alpha: 1.0),
+                    NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.10, alpha: 1.0),
+                    NSColor(calibratedRed: 0.80, green: 0.09, blue: 0.09, alpha: 1.0)
+                ]
         }
     }
 
@@ -123,11 +142,28 @@ enum MenuBarRenderer {
         return base
     }
 
-    private static func drawFlame(in rect: NSRect, color: NSColor) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: rect.height, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-        if let sym = NSImage(systemSymbolName: "flame.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
-            sym.draw(in: rect)
+    private static func drawAlertLine(width: CGFloat, sidePad: CGFloat, level: AlertLevel, isDarkMenuBar: Bool, pulseBright: Bool) {
+        let colors = level.barGradientColors(isDarkMenuBar: isDarkMenuBar)
+        guard !colors.isEmpty else { return }
+
+        let alpha: CGFloat = pulseBright ? 1.0 : (level == .danger ? 0.22 : 0.30)
+        let adjusted = colors.map { $0.withAlphaComponent(alpha) }
+        guard let gradient = NSGradient(colors: adjusted) else { return }
+
+        let lineRect = NSRect(x: sidePad, y: 0.2, width: max(4, width - sidePad * 2), height: 2.0)
+        let path = NSBezierPath(roundedRect: lineRect, xRadius: 1.0, yRadius: 1.0)
+
+        if pulseBright {
+            NSGraphicsContext.saveGraphicsState()
+            let glow = NSShadow()
+            glow.shadowColor = adjusted[1].withAlphaComponent(0.75)
+            glow.shadowBlurRadius = 2.5
+            glow.shadowOffset = .zero
+            glow.set()
+            gradient.draw(in: path, angle: 0)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            gradient.draw(in: path, angle: 0)
         }
     }
 
@@ -136,7 +172,8 @@ enum MenuBarRenderer {
         metrics: SystemMetrics,
         fontStyle: AppFontStyle = .system,
         fontScale: AppFontScale = .medium,
-        isDarkMenuBar: Bool = true
+        isDarkMenuBar: Bool = true,
+        pulseBright: Bool = true
     ) -> NSImage {
         let height: CGFloat = 22.0
         let sidePad: CGFloat = 2.5
@@ -145,7 +182,6 @@ enum MenuBarRenderer {
         let textColor: NSColor = useTemplate
             ? NSColor.black
             : (isDarkMenuBar ? NSColor.white : NSColor(white: 0.06, alpha: 1.0))
-        let flameColor = level.flameColor(isDarkMenuBar: isDarkMenuBar)
         let f = fontScale.menuBarFactor
 
         let labelFont = makeFont(size: 7.5 * f, weight: .regular, style: fontStyle, monospacedDigits: false)
@@ -191,19 +227,17 @@ enum MenuBarRenderer {
             let valueNS = valueText as NSString
             let wLabel = labelNS.size(withAttributes: labelAttrs).width
             let wValue = valueNS.size(withAttributes: valueAttrs).width
-            let flameW: CGFloat = (level != .normal) ? 8.5 : 0.0
-            let flameGap: CGFloat = (level != .normal) ? 2.0 : 0.0
-            let topRowW = wLabel + flameGap + flameW
             let minW: CGFloat = (module == .temp) ? 29.0 : 25.0
-            let contentW = ceil(max(minW, max(topRowW, wValue)))
+            let contentW = ceil(max(minW, max(wLabel, wValue)))
             let totalW = contentW + sidePad * 2
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
-                labelNS.draw(at: NSPoint(x: sidePad, y: 12.2), withAttributes: labelAttrs)
+                let yShift: CGFloat = (level != .normal) ? 1.2 : 0.0
+                labelNS.draw(at: NSPoint(x: sidePad, y: 12.2 + yShift * 0.5), withAttributes: labelAttrs)
+                valueNS.draw(at: NSPoint(x: sidePad, y: 0.4 + yShift), withAttributes: valueAttrs)
                 if level != .normal {
-                    drawFlame(in: NSRect(x: sidePad + wLabel + flameGap, y: 12.4, width: flameW, height: 8.5), color: flameColor)
+                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
                 }
-                valueNS.draw(at: NSPoint(x: sidePad, y: 0.2), withAttributes: valueAttrs)
                 return true
             }
             image.isTemplate = useTemplate
@@ -215,29 +249,27 @@ enum MenuBarRenderer {
             let freeVal = String(format: "%.1f GB", Double(metrics.diskFreeBytes) / 1_000_000_000.0) as NSString
             let useVal = String(format: "%.1f GB", Double(metrics.diskUsedBytes) / 1_000_000_000.0) as NSString
 
-            let flameW: CGFloat = (level != .normal) ? 9.5 : 0.0
-            let flameGap: CGFloat = (level != .normal) ? 2.5 : 0.0
             let labelW = ceil(max(fLabel.size(withAttributes: labelAttrs).width, uLabel.size(withAttributes: labelAttrs).width))
             let valW = ceil(max(freeVal.size(withAttributes: compactValueAttrs).width, useVal.size(withAttributes: compactValueAttrs).width))
             let gap: CGFloat = 3.0
-            let totalW = sidePad + flameW + flameGap + labelW + gap + valW + sidePad
+            let totalW = sidePad + labelW + gap + valW + sidePad
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
-                let topY: CGFloat = 11.2
-                let botY: CGFloat = 1.2
-                let labelX = sidePad + flameW + flameGap
-                let valX = labelX + labelW + gap
+                let yShift: CGFloat = (level != .normal) ? 1.2 : 0.0
+                let topY: CGFloat = 11.2 + yShift * 0.5
+                let botY: CGFloat = 1.2 + yShift
+                let valX = sidePad + labelW + gap
 
-                if level != .normal {
-                    drawFlame(in: NSRect(x: sidePad, y: 6.0, width: flameW, height: 10.0), color: flameColor)
-                }
-                fLabel.draw(at: NSPoint(x: labelX, y: topY + 0.8), withAttributes: labelAttrs)
-                uLabel.draw(at: NSPoint(x: labelX, y: botY + 0.8), withAttributes: labelAttrs)
+                fLabel.draw(at: NSPoint(x: sidePad, y: topY + 0.8), withAttributes: labelAttrs)
+                uLabel.draw(at: NSPoint(x: sidePad, y: botY + 0.8), withAttributes: labelAttrs)
 
                 let wFree = freeVal.size(withAttributes: compactValueAttrs).width
                 let wUse = useVal.size(withAttributes: compactValueAttrs).width
                 freeVal.draw(at: NSPoint(x: valX + (valW - wFree), y: topY), withAttributes: compactValueAttrs)
                 useVal.draw(at: NSPoint(x: valX + (valW - wUse), y: botY), withAttributes: compactValueAttrs)
+                if level != .normal {
+                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
+                }
                 return true
             }
             image.isTemplate = useTemplate
@@ -249,30 +281,28 @@ enum MenuBarRenderer {
             let upVal = formatSpeed(metrics.netUploadBps) as NSString
             let dnVal = formatSpeed(metrics.netDownloadBps) as NSString
 
-            let flameW: CGFloat = (level != .normal) ? 9.5 : 0.0
-            let flameGap: CGFloat = (level != .normal) ? 2.5 : 0.0
             let labelW = ceil(max(uLabel.size(withAttributes: labelAttrs).width, dLabel.size(withAttributes: labelAttrs).width))
             let minValW: CGFloat = ("999 KB/s" as NSString).size(withAttributes: compactValueAttrs).width
             let valW = ceil(max(minValW, max(upVal.size(withAttributes: compactValueAttrs).width, dnVal.size(withAttributes: compactValueAttrs).width)))
             let gap: CGFloat = 3.0
-            let totalW = sidePad + flameW + flameGap + labelW + gap + valW + sidePad
+            let totalW = sidePad + labelW + gap + valW + sidePad
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
-                let topY: CGFloat = 11.2
-                let botY: CGFloat = 1.2
-                let labelX = sidePad + flameW + flameGap
-                let valX = labelX + labelW + gap
+                let yShift: CGFloat = (level != .normal) ? 1.2 : 0.0
+                let topY: CGFloat = 11.2 + yShift * 0.5
+                let botY: CGFloat = 1.2 + yShift
+                let valX = sidePad + labelW + gap
 
-                if level != .normal {
-                    drawFlame(in: NSRect(x: sidePad, y: 6.0, width: flameW, height: 10.0), color: flameColor)
-                }
-                uLabel.draw(at: NSPoint(x: labelX, y: topY + 0.8), withAttributes: labelAttrs)
-                dLabel.draw(at: NSPoint(x: labelX, y: botY + 0.8), withAttributes: labelAttrs)
+                uLabel.draw(at: NSPoint(x: sidePad, y: topY + 0.8), withAttributes: labelAttrs)
+                dLabel.draw(at: NSPoint(x: sidePad, y: botY + 0.8), withAttributes: labelAttrs)
 
                 let wUp = upVal.size(withAttributes: compactValueAttrs).width
                 let wDn = dnVal.size(withAttributes: compactValueAttrs).width
                 upVal.draw(at: NSPoint(x: valX + (valW - wUp), y: topY), withAttributes: compactValueAttrs)
                 dnVal.draw(at: NSPoint(x: valX + (valW - wDn), y: botY), withAttributes: compactValueAttrs)
+                if level != .normal {
+                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
+                }
                 return true
             }
             image.isTemplate = useTemplate

@@ -23,6 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = SystemMonitor()
     private let state = AppState()
     private var timer: Timer?
+    private var pulseTimer: Timer?
+    private var pulseTimerInterval: TimeInterval = 0
+    private var pulseTickCount: Int = 0
+    private var dangerPulseBright: Bool = true
+    private var warningPulseBright: Bool = true
     private let sampleQueue = DispatchQueue(label: "com.ilhamromadhani.mcbar.sample", qos: .utility)
     private var isSamplingMetrics = false
 
@@ -121,16 +126,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private func renderModule(_ module: MenuBarModule, item: NSStatusItem) {
+        let level = AlertLevel.forModule(module, metrics: state.metrics)
+        let bright = (level == .danger) ? dangerPulseBright : warningPulseBright
+        let isDark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        item.button?.image = MenuBarRenderer.render(
+            module: module,
+            metrics: state.metrics,
+            fontStyle: state.fontStyle,
+            fontScale: state.fontScale,
+            isDarkMenuBar: isDark,
+            pulseBright: bright
+        )
+    }
+
     private func redrawMenuBar() {
+        var hasDanger = false
+        var hasWarning = false
         for (module, item) in statusItems where item.isVisible {
-            let isDark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            item.button?.image = MenuBarRenderer.render(
-                module: module,
-                metrics: state.metrics,
-                fontStyle: state.fontStyle,
-                fontScale: state.fontScale,
-                isDarkMenuBar: isDark
-            )
+            let level = AlertLevel.forModule(module, metrics: state.metrics)
+            if level == .danger { hasDanger = true }
+            else if level == .warning { hasWarning = true }
+            renderModule(module, item: item)
+        }
+        syncPulseTimer(hasDanger: hasDanger, hasWarning: hasWarning)
+    }
+
+    private func syncPulseTimer(hasDanger: Bool, hasWarning: Bool) {
+        let needed: TimeInterval = hasDanger ? 0.5 : (hasWarning ? 1.4 : 0)
+        if needed == pulseTimerInterval { return }
+        pulseTimer?.invalidate()
+        pulseTimer = nil
+        pulseTimerInterval = needed
+        pulseTickCount = 0
+        guard needed > 0 else { return }
+
+        let t = Timer.scheduledTimer(withTimeInterval: needed, repeats: true) { [weak self] _ in
+            self?.handlePulseTick()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        pulseTimer = t
+    }
+
+    private func handlePulseTick() {
+        pulseTickCount &+= 1
+        if pulseTimerInterval <= 0.6 {
+            dangerPulseBright.toggle()
+            if pulseTickCount % 3 == 0 {
+                warningPulseBright.toggle()
+            }
+        } else {
+            warningPulseBright.toggle()
+        }
+        for (module, item) in statusItems where item.isVisible {
+            let level = AlertLevel.forModule(module, metrics: state.metrics)
+            if level != .normal {
+                renderModule(module, item: item)
+            }
         }
     }
 
