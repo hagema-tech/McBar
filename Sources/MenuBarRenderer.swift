@@ -26,11 +26,15 @@ enum AlertLevel {
     case warning
     case danger
 
-    var menuBarColor: NSColor {
+    func flameColor(isDarkMenuBar: Bool) -> NSColor {
         switch self {
-        case .normal:  return NSColor.black
-        case .warning: return NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
-        case .danger:  return NSColor(calibratedRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
+        case .normal:  return NSColor.clear
+        case .warning: return isDarkMenuBar
+            ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.14, alpha: 1.0)
+            : NSColor(calibratedRed: 0.90, green: 0.38, blue: 0.04, alpha: 1.0)
+        case .danger:  return isDarkMenuBar
+            ? NSColor(calibratedRed: 1.00, green: 0.27, blue: 0.23, alpha: 1.0)
+            : NSColor(calibratedRed: 0.86, green: 0.15, blue: 0.15, alpha: 1.0)
         }
     }
 
@@ -119,17 +123,29 @@ enum MenuBarRenderer {
         return base
     }
 
+    private static func drawFlame(in rect: NSRect, color: NSColor) {
+        let cfg = NSImage.SymbolConfiguration(pointSize: rect.height, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        if let sym = NSImage(systemSymbolName: "flame.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+            sym.draw(in: rect)
+        }
+    }
+
     static func render(
         module: MenuBarModule,
         metrics: SystemMetrics,
         fontStyle: AppFontStyle = .system,
-        fontScale: AppFontScale = .medium
+        fontScale: AppFontScale = .medium,
+        isDarkMenuBar: Bool = true
     ) -> NSImage {
         let height: CGFloat = 22.0
         let sidePad: CGFloat = 2.5
         let level = AlertLevel.forModule(module, metrics: metrics)
-        let fgColor = level.menuBarColor
         let useTemplate = (level == .normal)
+        let textColor: NSColor = useTemplate
+            ? NSColor.black
+            : (isDarkMenuBar ? NSColor.white : NSColor(white: 0.06, alpha: 1.0))
+        let flameColor = level.flameColor(isDarkMenuBar: isDarkMenuBar)
         let f = fontScale.menuBarFactor
 
         let labelFont = makeFont(size: 7.5 * f, weight: .regular, style: fontStyle, monospacedDigits: false)
@@ -138,15 +154,15 @@ enum MenuBarRenderer {
 
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: labelFont,
-            .foregroundColor: fgColor
+            .foregroundColor: textColor
         ]
         let valueAttrs: [NSAttributedString.Key: Any] = [
             .font: valueFont,
-            .foregroundColor: fgColor
+            .foregroundColor: textColor
         ]
         let compactValueAttrs: [NSAttributedString.Key: Any] = [
             .font: compactValueFont,
-            .foregroundColor: fgColor
+            .foregroundColor: textColor
         ]
 
         switch module {
@@ -175,12 +191,18 @@ enum MenuBarRenderer {
             let valueNS = valueText as NSString
             let wLabel = labelNS.size(withAttributes: labelAttrs).width
             let wValue = valueNS.size(withAttributes: valueAttrs).width
+            let flameW: CGFloat = (level != .normal) ? 8.5 : 0.0
+            let flameGap: CGFloat = (level != .normal) ? 2.0 : 0.0
+            let topRowW = wLabel + flameGap + flameW
             let minW: CGFloat = (module == .temp) ? 29.0 : 25.0
-            let contentW = ceil(max(minW, max(wLabel, wValue)))
+            let contentW = ceil(max(minW, max(topRowW, wValue)))
             let totalW = contentW + sidePad * 2
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
                 labelNS.draw(at: NSPoint(x: sidePad, y: 12.2), withAttributes: labelAttrs)
+                if level != .normal {
+                    drawFlame(in: NSRect(x: sidePad + wLabel + flameGap, y: 12.4, width: flameW, height: 8.5), color: flameColor)
+                }
                 valueNS.draw(at: NSPoint(x: sidePad, y: 0.2), withAttributes: valueAttrs)
                 return true
             }
@@ -193,18 +215,24 @@ enum MenuBarRenderer {
             let freeVal = String(format: "%.1f GB", Double(metrics.diskFreeBytes) / 1_000_000_000.0) as NSString
             let useVal = String(format: "%.1f GB", Double(metrics.diskUsedBytes) / 1_000_000_000.0) as NSString
 
+            let flameW: CGFloat = (level != .normal) ? 9.5 : 0.0
+            let flameGap: CGFloat = (level != .normal) ? 2.5 : 0.0
             let labelW = ceil(max(fLabel.size(withAttributes: labelAttrs).width, uLabel.size(withAttributes: labelAttrs).width))
             let valW = ceil(max(freeVal.size(withAttributes: compactValueAttrs).width, useVal.size(withAttributes: compactValueAttrs).width))
             let gap: CGFloat = 3.0
-            let totalW = sidePad + labelW + gap + valW + sidePad
+            let totalW = sidePad + flameW + flameGap + labelW + gap + valW + sidePad
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
                 let topY: CGFloat = 11.2
                 let botY: CGFloat = 1.2
-                let valX = sidePad + labelW + gap
+                let labelX = sidePad + flameW + flameGap
+                let valX = labelX + labelW + gap
 
-                fLabel.draw(at: NSPoint(x: sidePad, y: topY + 0.8), withAttributes: labelAttrs)
-                uLabel.draw(at: NSPoint(x: sidePad, y: botY + 0.8), withAttributes: labelAttrs)
+                if level != .normal {
+                    drawFlame(in: NSRect(x: sidePad, y: 6.0, width: flameW, height: 10.0), color: flameColor)
+                }
+                fLabel.draw(at: NSPoint(x: labelX, y: topY + 0.8), withAttributes: labelAttrs)
+                uLabel.draw(at: NSPoint(x: labelX, y: botY + 0.8), withAttributes: labelAttrs)
 
                 let wFree = freeVal.size(withAttributes: compactValueAttrs).width
                 let wUse = useVal.size(withAttributes: compactValueAttrs).width
@@ -221,19 +249,25 @@ enum MenuBarRenderer {
             let upVal = formatSpeed(metrics.netUploadBps) as NSString
             let dnVal = formatSpeed(metrics.netDownloadBps) as NSString
 
+            let flameW: CGFloat = (level != .normal) ? 9.5 : 0.0
+            let flameGap: CGFloat = (level != .normal) ? 2.5 : 0.0
             let labelW = ceil(max(uLabel.size(withAttributes: labelAttrs).width, dLabel.size(withAttributes: labelAttrs).width))
             let minValW: CGFloat = ("999 KB/s" as NSString).size(withAttributes: compactValueAttrs).width
             let valW = ceil(max(minValW, max(upVal.size(withAttributes: compactValueAttrs).width, dnVal.size(withAttributes: compactValueAttrs).width)))
             let gap: CGFloat = 3.0
-            let totalW = sidePad + labelW + gap + valW + sidePad
+            let totalW = sidePad + flameW + flameGap + labelW + gap + valW + sidePad
 
             let image = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
                 let topY: CGFloat = 11.2
                 let botY: CGFloat = 1.2
-                let valX = sidePad + labelW + gap
+                let labelX = sidePad + flameW + flameGap
+                let valX = labelX + labelW + gap
 
-                uLabel.draw(at: NSPoint(x: sidePad, y: topY + 0.8), withAttributes: labelAttrs)
-                dLabel.draw(at: NSPoint(x: sidePad, y: botY + 0.8), withAttributes: labelAttrs)
+                if level != .normal {
+                    drawFlame(in: NSRect(x: sidePad, y: 6.0, width: flameW, height: 10.0), color: flameColor)
+                }
+                uLabel.draw(at: NSPoint(x: labelX, y: topY + 0.8), withAttributes: labelAttrs)
+                dLabel.draw(at: NSPoint(x: labelX, y: botY + 0.8), withAttributes: labelAttrs)
 
                 let wUp = upVal.size(withAttributes: compactValueAttrs).width
                 let wDn = dnVal.size(withAttributes: compactValueAttrs).width

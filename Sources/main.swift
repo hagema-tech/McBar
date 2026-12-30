@@ -123,11 +123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func redrawMenuBar() {
         for (module, item) in statusItems where item.isVisible {
+            let isDark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             item.button?.image = MenuBarRenderer.render(
                 module: module,
                 metrics: state.metrics,
                 fontStyle: state.fontStyle,
-                fontScale: state.fontScale
+                fontScale: state.fontScale,
+                isDarkMenuBar: isDark
             )
         }
     }
