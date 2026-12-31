@@ -22,6 +22,11 @@ final class AppState: ObservableObject {
     @Published var isLoadingProcesses: Bool = false
     @Published var storageScanItems: [ProcessUsage] = []
     @Published var isScanningStorage: Bool = false
+    @Published var cleanableTargets: [CleanableTarget] = []
+    @Published var selectedCleanIDs: Set<String> = []
+    @Published var systemStorageBreakdown = SystemStorageBreakdown()
+    @Published var isCleaningStorage: Bool = false
+    @Published var isConfirmingClean: Bool = false
     var hardwareInfo = HardwareInfo()
 
     @Published var language: AppLanguage {
@@ -60,6 +65,7 @@ final class AppState: ObservableObject {
     var onAppearanceChange: (() -> Void)?
     var onIntervalChange: (() -> Void)?
     var onScanStorage: (() -> Void)?
+    var onCleanSelected: (([String]) -> Void)?
     var onQuit: (() -> Void)?
 
     init() {
@@ -280,8 +286,10 @@ struct PopoverView: View {
                     .progressViewStyle(.linear)
                     .tint(levelColor(lvl))
             }
-            metricRow("User", String(format: "%.1f%%", state.metrics.cpuUser))
-            metricRow(state.t("Sistem", "System"), String(format: "%.1f%%", state.metrics.cpuSystem))
+            calloutBreakdownBox {
+                metricRow("User", String(format: "%.1f%%", state.metrics.cpuUser))
+                metricRow(state.t("Sistem", "System"), String(format: "%.1f%%", state.metrics.cpuSystem))
+            }
             metricRow("Idle", String(format: "%.1f%%", idle))
             metricRow(state.t("Suhu", "Temperature"), String(format: "%.1f °C", state.metrics.cpuTemp))
             topProcessSection(title: state.t("Proses CPU", "CPU Processes"))
@@ -320,9 +328,11 @@ struct PopoverView: View {
                     .progressViewStyle(.linear)
                     .tint(levelColor(lvl))
             }
-            metricRow(state.t("Memori Aplikasi", "App Memory"), String(format: "%.2f GB", appGB))
-            metricRow(state.t("Memori Kernel", "Wired Memory"), String(format: "%.2f GB", wiredGB))
-            metricRow(state.t("Terkompresi", "Compressed"), String(format: "%.2f GB", compGB))
+            calloutBreakdownBox {
+                metricRow(state.t("Memori Aplikasi", "App Memory"), String(format: "%.2f GB", appGB))
+                metricRow(state.t("Memori Kernel", "Wired Memory"), String(format: "%.2f GB", wiredGB))
+                metricRow(state.t("Terkompresi", "Compressed"), String(format: "%.2f GB", compGB))
+            }
             metricRow(state.t("Tersedia", "Available"), String(format: "%.2f GB", freeGB))
             metricRow(state.t("Kapasitas", "Capacity"), String(format: "%.0f GB", totalGB))
             if state.metrics.swapTotalBytes > 0 {
@@ -348,7 +358,6 @@ struct PopoverView: View {
                     .progressViewStyle(.linear)
                     .tint(levelColor(lvl))
             }
-            metricRow(state.t("Tersedia", "Available"), formatDecimalGB(state.metrics.diskFreeBytes))
             metricRow(state.t("Kosong", "Free"), formatDecimalGB(state.metrics.diskPureFreeBytes))
             if purgeable > 0 {
                 metricRow(state.t("Dapat Dihapus", "Purgeable"), formatDecimalGB(purgeable))
@@ -386,10 +395,10 @@ struct PopoverView: View {
         case .gpu:
             return state.t("Total Waktu GPU", "Total GPU Time")
         case .ram:
-            return state.t("Total Proses", "Processes Total")
+            return "RAM + Swap"
         case .disk:
             return isScannedStorage
-                ? state.t("Total Terpindai", "Total Scanned")
+                ? state.t("Total Terpakai", "Total Used")
                 : state.t("Total Aplikasi", "Total Applications")
         case .net:
             return state.t("Total Trafik", "Total Traffic")
@@ -483,15 +492,27 @@ struct PopoverView: View {
                 .foregroundColor(.secondary)
                 .padding(.vertical, 4)
         } else if isDisk && !state.storageScanItems.isEmpty {
-            let folders = state.storageScanItems.filter { $0.path != nil && !$0.path!.hasSuffix(".app") }
-            let apps = state.storageScanItems.filter { $0.path?.hasSuffix(".app") == true }
+            let homeAppsPrefix = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Applications/"
+            let isApp: (ProcessUsage) -> Bool = { item in
+                guard let p = item.path else { return false }
+                return p.hasSuffix(".app") || p.hasPrefix("/Applications/") || p.hasPrefix(homeAppsPrefix)
+            }
+            let folders = state.storageScanItems.filter { $0.path != nil && !isApp($0) }
+            let apps = state.storageScanItems.filter { isApp($0) }
             let shownFolders = state.showAllProcesses ? folders : Array(folders.prefix(10))
             let shownApps = state.showAllProcesses ? apps : Array(apps.prefix(10))
             let foldersBytes = folders.reduce(0.0) { $0 + $1.rawValue }
             let appsBytes = apps.reduce(0.0) { $0 + $1.rawValue }
+            let scannedBytes = foldersBytes + appsBytes
+            let usedBytes = Double(state.metrics.diskUsedBytes)
+            let systemProtectedBytes = max(0.0, usedBytes - scannedBytes)
+            let totalDisplayBytes = max(usedBytes, scannedBytes)
 
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 6) {
+                    if !state.cleanableTargets.isEmpty {
+                        safeCleanBox
+                    }
                     if !shownFolders.isEmpty {
                         groupHeader(
                             title: state.t("Folder", "Folders"),
@@ -513,6 +534,43 @@ struct PopoverView: View {
                             diskRow(proc, isFolder: false)
                         }
                     }
+                    if systemProtectedBytes >= 100_000_000 {
+                        let sys = state.systemStorageBreakdown
+                        let osD = Double(sys.osBytes)
+                        let preD = Double(sys.prebootRecoveryBytes)
+                        let vmD = Double(sys.vmSwapBytes)
+                        let knownSys = osD + preD + vmD
+                        let protectedD = max(0.0, systemProtectedBytes - knownSys)
+                        let sysRows: [(icon: String, label: String, bytes: Double)] = [
+                            ("desktopcomputer", "macOS System", osD),
+                            ("wrench.and.screwdriver", state.t("Preboot dan Recovery", "Preboot and Recovery"), preD),
+                            ("memorychip", "VM Swap", vmD),
+                            ("lock.shield", state.t("Data Terlindungi", "Protected Data"), protectedD)
+                        ].filter { $0.bytes >= 100_000_000 }
+
+                        Divider().padding(.vertical, 2)
+                        groupHeader(
+                            title: state.t("Sistem", "System"),
+                            count: sysRows.count,
+                            total: String(format: "%.1f GB", systemProtectedBytes / 1_000_000_000.0)
+                        )
+                        ForEach(sysRows, id: \.label) { row in
+                            HStack(alignment: .center, spacing: 6) {
+                                Image(systemName: row.icon)
+                                    .font(state.uiFont(10.5))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 15, height: 15)
+                                Text(row.label)
+                                    .font(state.uiFont(11))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(String(format: "%.1f GB", row.bytes / 1_000_000_000.0))
+                                    .font(state.monoFont(11.5, weight: .medium))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
                 }
             }
             .frame(height: state.showAllProcesses ? 300.0 : 220.0)
@@ -520,7 +578,7 @@ struct PopoverView: View {
             fixedTotalFooter(
                 label: totalLabel(for: .disk, isScannedStorage: true),
                 count: activeList.count,
-                totalText: formattedTotal(for: .disk, list: activeList)
+                totalText: String(format: "%.1f GB", totalDisplayBytes / 1_000_000_000.0)
             )
         } else {
             let displayed = state.showAllProcesses
@@ -588,6 +646,144 @@ struct PopoverView: View {
         }
     }
 
+    private var safeCleanBox: some View {
+        let totalBytes = state.cleanableTargets.reduce(UInt64(0)) { $0 &+ $1.bytes }
+        let selectedBytes = state.cleanableTargets
+            .filter { state.selectedCleanIDs.contains($0.id) }
+            .reduce(UInt64(0)) { $0 &+ $1.bytes }
+        let hasSelection = !state.selectedCleanIDs.isEmpty
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .font(state.uiFont(10.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                Text(state.t("Pembersihan Aman", "Safe Clean"))
+                    .font(state.uiFont(10.5, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(formatSize(totalBytes))
+                    .font(state.monoFont(10.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+            }
+
+            ForEach(state.cleanableTargets) { target in
+                let checked = state.selectedCleanIDs.contains(target.id)
+                HStack(spacing: 6) {
+                    Button(action: {
+                        if checked {
+                            state.selectedCleanIDs.remove(target.id)
+                        } else {
+                            state.selectedCleanIDs.insert(target.id)
+                        }
+                        state.isConfirmingClean = false
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                .font(state.uiFont(12))
+                                .foregroundColor(checked ? .accentColor : .secondary)
+                            Text(state.language == .id ? target.labelID : target.labelEN)
+                                .font(state.uiFont(11))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(formatSize(target.bytes))
+                                .font(state.monoFont(10.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(state.isCleaningStorage)
+
+                    Button(action: {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: target.path))
+                    }) {
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(state.uiFont(10.5))
+                            .foregroundColor(.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help(state.t("Buka di Finder", "Open in Finder"))
+                }
+            }
+
+            Divider().padding(.vertical, 1)
+
+            HStack(spacing: 6) {
+                if state.isCleaningStorage {
+                    ProgressView()
+                        .scaleEffect(0.45)
+                        .frame(width: 12, height: 12)
+                    Text(state.t("Membersihkan...", "Cleaning..."))
+                        .font(state.uiFont(10))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                } else if state.isConfirmingClean {
+                    Text(state.t("Hapus \(formatSize(selectedBytes))?", "Clean \(formatSize(selectedBytes))?"))
+                        .font(state.uiFont(10, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button(action: { state.isConfirmingClean = false }) {
+                        Text(state.t("Batal", "Cancel"))
+                            .font(state.uiFont(10, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.14))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: {
+                        let ids = Array(state.selectedCleanIDs)
+                        state.isConfirmingClean = false
+                        state.onCleanSelected?(ids)
+                    }) {
+                        Text(state.t("Ya", "Yes"))
+                            .font(state.uiFont(10, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Color.red)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Spacer()
+                    Button(action: { state.isConfirmingClean = true }) {
+                        Text(hasSelection
+                             ? state.t("Bersihkan \(formatSize(selectedBytes))", "Clean \(formatSize(selectedBytes))")
+                             : state.t("Pilih item", "Select items"))
+                            .font(state.uiFont(10, weight: .semibold))
+                            .foregroundColor(hasSelection ? .white : .secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(hasSelection ? Color.red : Color.secondary.opacity(0.16))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasSelection)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.035))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color.secondary.opacity(0.24), lineWidth: 0.9)
+        )
+        .cornerRadius(7)
+        .padding(.bottom, 2)
+    }
+
+    private func formatSize(_ bytes: UInt64) -> String {
+        let d = Double(bytes)
+        if d >= 1_000_000_000 { return String(format: "%.1f GB", d / 1_000_000_000.0) }
+        return String(format: "%.0f MB", d / 1_000_000.0)
+    }
+
     private func groupHeader(title: String, count: Int, total: String) -> some View {
         HStack(spacing: 5) {
             Text(title)
@@ -646,6 +842,23 @@ struct PopoverView: View {
         }
     }
 
+    private func calloutBreakdownBox<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            content()
+        }
+        .padding(.horizontal, 9)
+        .padding(.top, 12)
+        .padding(.bottom, 7)
+        .background(
+            CalloutBubbleShape(arrowOffset: 18, arrowWidth: 10, arrowHeight: 5, cornerRadius: 7)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            CalloutBubbleShape(arrowOffset: 18, arrowWidth: 10, arrowHeight: 5, cornerRadius: 7)
+                .stroke(Color.secondary.opacity(0.28), lineWidth: 0.9)
+        )
+    }
+
     private func metricRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
@@ -666,6 +879,37 @@ struct PopoverView: View {
         if d >= 1_000_000_000 { return String(format: "%.2f GB", d / 1_000_000_000) }
         if d >= 1_000_000 { return String(format: "%.1f MB", d / 1_000_000) }
         return String(format: "%.0f KB", d / 1_000)
+    }
+}
+
+private struct CalloutBubbleShape: Shape {
+    let arrowOffset: CGFloat
+    let arrowWidth: CGFloat
+    let arrowHeight: CGFloat
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let top = rect.minY + arrowHeight
+        let r = min(cornerRadius, min(rect.width, rect.height - arrowHeight) / 2)
+        let arrowStart = max(rect.minX + r + 2, rect.minX + arrowOffset)
+        let arrowMid = arrowStart + arrowWidth / 2
+        let arrowEnd = min(rect.maxX - r - 2, arrowStart + arrowWidth)
+
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + r, y: top))
+        p.addLine(to: CGPoint(x: arrowStart, y: top))
+        p.addLine(to: CGPoint(x: arrowMid, y: rect.minY))
+        p.addLine(to: CGPoint(x: arrowEnd, y: top))
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: top))
+        p.addArc(center: CGPoint(x: rect.maxX - r, y: top + r), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        p.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.minX, y: top + r))
+        p.addArc(center: CGPoint(x: rect.minX + r, y: top + r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        p.closeSubpath()
+        return p
     }
 }
 

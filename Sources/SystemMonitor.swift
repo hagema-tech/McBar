@@ -12,6 +12,21 @@ struct ProcessUsage: Identifiable {
     var rawValue: Double = 0
 }
 
+struct CleanableTarget: Identifiable {
+    let id: String
+    let labelID: String
+    let labelEN: String
+    let path: String
+    let bytes: UInt64
+    let defaultSelected: Bool
+}
+
+struct SystemStorageBreakdown {
+    var osBytes: UInt64 = 0
+    var prebootRecoveryBytes: UInt64 = 0
+    var vmSwapBytes: UInt64 = 0
+}
+
 struct HardwareInfo {
     var modelName: String = "Mac"
     var osVersion: String = "macOS"
@@ -85,8 +100,8 @@ final class SystemMonitor {
 
     private typealias CreateClientFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
     private typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
-    private typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> CFArray?
-    private typealias CopyPropertyFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> CFTypeRef?
+    private typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
+    private typealias CopyPropertyFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> Unmanaged<AnyObject>?
     private typealias CopyEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, Int32, Int64) -> UnsafeMutableRawPointer?
     private typealias GetFloatValueFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Double
 
@@ -314,9 +329,20 @@ final class SystemMonitor {
     private var lastDiskScanTime: TimeInterval = 0
     private let diskLock = NSLock()
     private var isDiskScanning = false
+    private let cleanLock = NSLock()
+    private var isCleaning = false
 
     private let iconCacheLock = NSLock()
     private var iconCache: [String: NSImage] = [:]
+
+    private func resizedIcon(_ source: NSImage) -> NSImage {
+        let targetSize = NSSize(width: 18, height: 18)
+        let img = NSImage(size: targetSize, flipped: false) { rect in
+            source.draw(in: rect)
+            return true
+        }
+        return img
+    }
 
     private func cachedIcon(forFile path: String) -> NSImage {
         iconCacheLock.lock()
@@ -325,28 +351,37 @@ final class SystemMonitor {
             return existing
         }
         iconCacheLock.unlock()
-        let img = NSWorkspace.shared.icon(forFile: path)
+        let img = autoreleasepool {
+            resizedIcon(NSWorkspace.shared.icon(forFile: path))
+        }
         iconCacheLock.lock()
-        if iconCache.count > 120 { iconCache.removeAll() }
+        if iconCache.count >= 40 { iconCache.removeAll() }
         iconCache[path] = img
         iconCacheLock.unlock()
         return img
     }
 
-    private func runningAppsByPID() -> [Int32: (name: String, icon: NSImage?)] {
-        var map: [Int32: (String, NSImage?)] = [:]
+    func trimCaches() {
+        iconCacheLock.lock()
+        iconCache.removeAll()
+        iconCacheLock.unlock()
+    }
+
+    private func runningAppsByPID() -> [Int32: (name: String, path: String?)] {
+        var map: [Int32: (String, String?)] = [:]
         for app in NSWorkspace.shared.runningApplications {
             let pid = app.processIdentifier
             if let name = app.localizedName {
-                map[pid] = (name, app.icon)
+                map[pid] = (name, app.bundleURL?.path)
             }
         }
         return map
     }
 
-    private func resolveAppInfo(pid: Int32, fallbackName: String, runningMap: [Int32: (name: String, icon: NSImage?)]) -> (name: String, icon: NSImage?) {
+    private func resolveAppInfo(pid: Int32, fallbackName: String, runningMap: [Int32: (name: String, path: String?)]) -> (name: String, icon: NSImage?) {
         if let found = runningMap[pid] {
-            return found
+            let icon = found.path.map { cachedIcon(forFile: $0) }
+            return (found.name, icon)
         }
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
@@ -452,19 +487,26 @@ final class SystemMonitor {
     }
 
     func readTopRAM() -> [ProcessUsage] {
-        guard let output = runQuickCommand("/bin/ps", ["-Aceo", "pid,rss,comm", "-m"]) else { return [] }
+        guard let output = runQuickCommand("/bin/ps", ["-Aceo", "pid,rss,comm"]) else { return [] }
         let runningMap = runningAppsByPID()
         var agg: [String: (val: UInt64, icon: NSImage?)] = [:]
         for line in output.split(separator: "\n").dropFirst() {
             let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
             guard parts.count == 3,
                   let pid = Int32(parts[0]),
-                  let kb = UInt64(parts[1]),
-                  kb >= 1024 else { continue }
+                  let kb = UInt64(parts[1]) else { continue }
+            var info = rusage_info_v4()
+            let res = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
+                    proc_pid_rusage(pid, RUSAGE_INFO_V4, rptr)
+                }
+            }
+            let bytes: UInt64 = (res == 0) ? info.ri_phys_footprint : (kb * 1024)
+            guard bytes >= 1_048_576 else { continue }
             let rawName = String(parts[2])
             let resolved = resolveAppInfo(pid: pid, fallbackName: rawName, runningMap: runningMap)
             let cur = agg[resolved.name]
-            agg[resolved.name] = ((cur?.val ?? 0) + kb * 1024, cur?.icon ?? resolved.icon)
+            agg[resolved.name] = ((cur?.val ?? 0) + bytes, cur?.icon ?? resolved.icon)
         }
         return agg.sorted { $0.value.val > $1.value.val }
             .map { item in
@@ -474,41 +516,85 @@ final class SystemMonitor {
             }
     }
 
-    func readTopDisk() -> [ProcessUsage] {
+    private func readInstalledApplications() -> [(name: String, bytes: UInt64, path: String)] {
+        var appPaths: [String] = []
+        let fm = FileManager.default
+        let homeApps = "\(fm.homeDirectoryForCurrentUser.path)/Applications"
+        let skipNames: Set<String> = ["Utilities", ".localized"]
+        for dir in ["/Applications", homeApps] {
+            if let entries = try? fm.contentsOfDirectory(atPath: dir) {
+                for name in entries where !name.hasPrefix(".") && !skipNames.contains(name) {
+                    let full = "\(dir)/\(name)"
+                    if name.hasSuffix(".app") {
+                        appPaths.append(full)
+                    } else {
+                        var isDir: ObjCBool = false
+                        if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                            appPaths.append(full)
+                        }
+                    }
+                }
+            }
+        }
+        guard !appPaths.isEmpty else { return [] }
+
+        var sizeByPath: [String: UInt64] = [:]
+        var missingPaths: [String] = []
+
+        if let mdOut = runQuickCommand("/usr/bin/mdls", ["-name", "kMDItemPhysicalSize", "-raw"] + appPaths) {
+            let values = mdOut.components(separatedBy: "\0")
+            for (idx, path) in appPaths.enumerated() {
+                if idx < values.count,
+                   let bytes = UInt64(values[idx].trimmingCharacters(in: .whitespacesAndNewlines)),
+                   bytes >= 1_000_000 {
+                    sizeByPath[path] = bytes
+                } else {
+                    missingPaths.append(path)
+                }
+            }
+        } else {
+            missingPaths = appPaths
+        }
+
+        if !missingPaths.isEmpty,
+           let duOut = runQuickCommand("/usr/bin/du", ["-skL"] + missingPaths) {
+            for line in duOut.split(separator: "\n") {
+                let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == "\t" || $0 == " " })
+                guard parts.count == 2, let kb = UInt64(parts[0]), kb > 0 else { continue }
+                sizeByPath[String(parts[1])] = kb * 1024
+            }
+        }
+
+        return appPaths.compactMap { path in
+            guard let bytes = sizeByPath[path], bytes > 0 else { return nil }
+            let displayName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            return (displayName, bytes, path)
+        }
+    }
+
+    func readTopDisk(forceRefresh: Bool = false) -> [ProcessUsage] {
         let now = Date().timeIntervalSinceReferenceDate
         diskLock.lock()
-        if !cachedDiskItems.isEmpty && (now - lastDiskScanTime) < 60.0 {
+        if !forceRefresh && !cachedDiskItems.isEmpty && (now - lastDiskScanTime) < 60.0 {
             let items = cachedDiskItems
             diskLock.unlock()
             return items
         }
         diskLock.unlock()
 
-        var appPaths: [String] = []
-        if let appEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
-            for name in appEntries where name.hasSuffix(".app") {
-                appPaths.append("/Applications/\(name)")
-            }
-        }
-
-        var rawItems: [(name: String, bytes: UInt64, path: String)] = []
-        if !appPaths.isEmpty,
-           let mdOut = runQuickCommand("/usr/bin/mdls", ["-name", "kMDItemPhysicalSize", "-raw"] + appPaths) {
-            let values = mdOut.components(separatedBy: "\0")
-            for (idx, path) in appPaths.enumerated() where idx < values.count {
-                if let bytes = UInt64(values[idx].trimmingCharacters(in: .whitespacesAndNewlines)), bytes >= 1_000_000 {
-                    let displayName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-                    rawItems.append((displayName, bytes, path))
-                }
-            }
-        }
+        let rawItems = readInstalledApplications()
 
         let sorted = rawItems.sorted { $0.bytes > $1.bytes }
             .map { item -> ProcessUsage in
                 let d = Double(item.bytes)
-                let val = d >= 1_000_000_000
-                    ? String(format: "%.1f GB", d / 1_000_000_000.0)
-                    : String(format: "%.0f MB", d / 1_000_000.0)
+                let val: String
+                if d >= 1_000_000_000 {
+                    val = String(format: "%.1f GB", d / 1_000_000_000.0)
+                } else if d >= 1_000_000 {
+                    val = String(format: "%.0f MB", d / 1_000_000.0)
+                } else {
+                    val = String(format: "%.0f KB", d / 1_000.0)
+                }
                 let icon = cachedIcon(forFile: item.path)
                 return ProcessUsage(name: item.name, value: val, icon: icon, path: item.path, rawValue: Double(item.bytes))
             }
@@ -542,12 +628,27 @@ final class SystemMonitor {
             "Library/Caches",
             "Library/Developer",
             "Library/Application Support",
-            "Library/Logs"
+            "Library/Logs",
+            "Library/Android",
+            "Library/Group Containers",
+            "Library/pnpm",
+            "Library/Python",
+            "Library/CloudStorage"
         ]
         for sub in librarySubs {
             let full = "\(home)/\(sub)"
             if FileManager.default.fileExists(atPath: full) {
                 targets.append((sub, full))
+            }
+        }
+
+        let extraRoots: [(label: String, path: String)] = [
+            ("opt", "/opt"),
+            ("System Library", "/Library")
+        ]
+        for root in extraRoots {
+            if FileManager.default.fileExists(atPath: root.path) {
+                targets.append(root)
             }
         }
 
@@ -565,24 +666,7 @@ final class SystemMonitor {
         let paths = targets.map { $0.path }
         let labelByPath = Dictionary(uniqueKeysWithValues: targets.map { ($0.path, $0.label) })
 
-        var items: [(name: String, bytes: UInt64, path: String)] = []
-
-        var appPaths: [String] = []
-        if let appEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
-            for name in appEntries where name.hasSuffix(".app") {
-                appPaths.append("/Applications/\(name)")
-            }
-        }
-        if !appPaths.isEmpty,
-           let mdOut = runQuickCommand("/usr/bin/mdls", ["-name", "kMDItemPhysicalSize", "-raw"] + appPaths) {
-            let values = mdOut.components(separatedBy: "\0")
-            for (idx, path) in appPaths.enumerated() where idx < values.count {
-                if let bytes = UInt64(values[idx].trimmingCharacters(in: .whitespacesAndNewlines)), bytes >= 1_000_000 {
-                    let displayName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-                    items.append((displayName, bytes, path))
-                }
-            }
-        }
+        var items: [(name: String, bytes: UInt64, path: String)] = readInstalledApplications()
 
         if !paths.isEmpty,
            let output = runQuickCommand("/usr/bin/du", ["-sk"] + paths) {
@@ -598,11 +682,144 @@ final class SystemMonitor {
         return items.sorted { $0.bytes > $1.bytes }
             .map { item in
                 let d = Double(item.bytes)
-                let val = d >= 1_000_000_000
-                    ? String(format: "%.1f GB", d / 1_000_000_000.0)
-                    : String(format: "%.0f MB", d / 1_000_000.0)
+                let val: String
+                if d >= 1_000_000_000 {
+                    val = String(format: "%.1f GB", d / 1_000_000_000.0)
+                } else if d >= 1_000_000 {
+                    val = String(format: "%.0f MB", d / 1_000_000.0)
+                } else {
+                    val = String(format: "%.0f KB", d / 1_000.0)
+                }
                 return ProcessUsage(name: item.name, value: val, icon: cachedIcon(forFile: item.path), path: item.path, rawValue: Double(item.bytes))
             }
+    }
+
+    func scanCleanableTargets() -> [CleanableTarget] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let specs: [(id: String, labelID: String, labelEN: String, path: String, defaultSelected: Bool)] = [
+            ("trash", "Sampah", "Trash", "\(home)/.Trash", true),
+            ("caches", "Cache Aplikasi", "App Caches", "\(home)/Library/Caches", true),
+            ("logs", "Log Aplikasi", "App Logs", "\(home)/Library/Logs", true),
+            ("xcode", "Xcode DerivedData", "Xcode DerivedData", "\(home)/Library/Developer/Xcode/DerivedData", false),
+            ("npm", "Cache NPM", "NPM Cache", "\(home)/.npm/_cacache", false),
+            ("homebrew", "Cache Homebrew", "Homebrew Cache", "\(home)/Library/Caches/Homebrew", false),
+            ("uv", "Cache UV", "UV Cache", "\(home)/.cache/uv", false)
+        ]
+        let existing = specs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty,
+              let output = runQuickCommand("/usr/bin/du", ["-sk"] + existing.map { $0.path }) else {
+            return []
+        }
+
+        var sizeByPath: [String: UInt64] = [:]
+        for line in output.split(separator: "\n") {
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == "\t" || $0 == " " })
+            guard parts.count == 2, let kb = UInt64(parts[0]) else { continue }
+            sizeByPath[String(parts[1])] = kb * 1024
+        }
+
+        return existing.compactMap { spec in
+            let bytes = sizeByPath[spec.path] ?? 0
+            guard bytes >= 1_000_000 else { return nil }
+            return CleanableTarget(
+                id: spec.id,
+                labelID: spec.labelID,
+                labelEN: spec.labelEN,
+                path: spec.path,
+                bytes: bytes,
+                defaultSelected: spec.defaultSelected
+            )
+        }
+    }
+
+    func cleanTargets(ids: [String]) -> Bool {
+        cleanLock.lock()
+        if isCleaning {
+            cleanLock.unlock()
+            return false
+        }
+        isCleaning = true
+        cleanLock.unlock()
+
+        defer {
+            cleanLock.lock()
+            isCleaning = false
+            cleanLock.unlock()
+        }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let fm = FileManager.default
+
+        for id in ids {
+            let targetPath: String
+            switch id {
+            case "trash":    targetPath = "\(home)/.Trash"
+            case "caches":   targetPath = "\(home)/Library/Caches"
+            case "logs":     targetPath = "\(home)/Library/Logs"
+            case "xcode":    targetPath = "\(home)/Library/Developer/Xcode/DerivedData"
+            case "npm":      targetPath = "\(home)/.npm/_cacache"
+            case "homebrew": targetPath = "\(home)/Library/Caches/Homebrew"
+            case "uv":       targetPath = "\(home)/.cache/uv"
+            default:         continue
+            }
+
+            let dirURL = URL(fileURLWithPath: targetPath, isDirectory: true)
+            guard let children = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else {
+                continue
+            }
+
+            for child in children {
+                autoreleasepool {
+                    let name = child.lastPathComponent
+                    if id == "caches" {
+                        if name.contains("CloudKit") || name.contains("com.apple.nsurlsessiond") {
+                            return
+                        }
+                    }
+                    try? fm.removeItem(at: child)
+                }
+            }
+        }
+        return true
+    }
+
+    func readSystemStorageBreakdown() -> SystemStorageBreakdown {
+        var result = SystemStorageBreakdown()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        proc.arguments = ["apfs", "list", "-plist"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let containers = plist["Containers"] as? [[String: Any]] else {
+                return result
+            }
+            for container in containers {
+                guard let volumes = container["Volumes"] as? [[String: Any]] else { continue }
+                let hasDataRole = volumes.contains { ($0["Roles"] as? [String] ?? []).contains("Data") }
+                guard hasDataRole else { continue }
+                for vol in volumes {
+                    let roles = vol["Roles"] as? [String] ?? []
+                    let used = (vol["CapacityInUse"] as? NSNumber)?.uint64Value ?? 0
+                    if roles.contains("System") {
+                        result.osBytes &+= used
+                    } else if roles.contains("Preboot") || roles.contains("Recovery") || roles.contains("Update") {
+                        result.prebootRecoveryBytes &+= used
+                    } else if roles.contains("VM") {
+                        result.vmSwapBytes &+= used
+                    }
+                }
+                break
+            }
+        } catch {
+            return result
+        }
+        return result
     }
 
     func readTopNetwork() -> [ProcessUsage] {
@@ -809,7 +1026,7 @@ final class SystemMonitor {
             }
         }
 
-        let used = total > available ? (total - available) : 0
+        let used = total > pureFree ? (total - pureFree) : 0
         return (total, used, available, pureFree)
     }
 
@@ -824,10 +1041,11 @@ final class SystemMonitor {
             let copyProp = copyPropertyFn,
             let copyEvent = copyEventFn,
             let getFloat = getFloatFn,
-            let services = copyServices(client) as? [AnyObject]
+            let servicesUnmanaged = copyServices(client)
         else {
             return (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         }
+        let services = servicesUnmanaged.takeRetainedValue() as [AnyObject]
 
         var cpuPVals: [Double] = []
         var cpuEVals: [Double] = []
@@ -841,7 +1059,8 @@ final class SystemMonitor {
 
         for svc in services {
             let ptr = Unmanaged.passUnretained(svc).toOpaque()
-            guard let name = copyProp(ptr, "Product" as CFString) as? String else { continue }
+            guard let propUnmanaged = copyProp(ptr, "Product" as CFString),
+                  let name = propUnmanaged.takeRetainedValue() as? String else { continue }
             guard let ev = copyEvent(ptr, 15, 0, 0) else { continue }
             let temp = getFloat(ev, 15 << 16)
             Unmanaged<AnyObject>.fromOpaque(ev).release()

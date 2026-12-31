@@ -26,34 +26,38 @@ enum AlertLevel {
     case warning
     case danger
 
-    func barGradientColors(isDarkMenuBar: Bool) -> [NSColor] {
+    func emberPalette(isDarkMenuBar: Bool) -> (outer: NSColor, mid: NSColor, core: NSColor, glow: NSColor)? {
         switch self {
         case .normal:
-            return []
+            return nil
         case .warning:
             return isDarkMenuBar
-                ? [
-                    NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.08, alpha: 1.0),
-                    NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.16, alpha: 1.0),
-                    NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.08, alpha: 1.0)
-                ]
-                : [
-                    NSColor(calibratedRed: 0.85, green: 0.34, blue: 0.03, alpha: 1.0),
-                    NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0),
-                    NSColor(calibratedRed: 0.85, green: 0.34, blue: 0.03, alpha: 1.0)
-                ]
+                ? (
+                    outer: NSColor(calibratedRed: 0.90, green: 0.32, blue: 0.02, alpha: 0.88),
+                    mid:   NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.05, alpha: 1.00),
+                    core:  NSColor(calibratedRed: 1.00, green: 0.95, blue: 0.55, alpha: 0.95),
+                    glow:  NSColor(calibratedRed: 1.00, green: 0.62, blue: 0.00, alpha: 0.85)
+                )
+                : (
+                    outer: NSColor(calibratedRed: 0.78, green: 0.24, blue: 0.00, alpha: 0.92),
+                    mid:   NSColor(calibratedRed: 0.96, green: 0.52, blue: 0.00, alpha: 1.00),
+                    core:  NSColor(calibratedRed: 1.00, green: 0.88, blue: 0.28, alpha: 0.98),
+                    glow:  NSColor(calibratedRed: 0.95, green: 0.45, blue: 0.00, alpha: 0.75)
+                )
         case .danger:
             return isDarkMenuBar
-                ? [
-                    NSColor(calibratedRed: 0.94, green: 0.15, blue: 0.15, alpha: 1.0),
-                    NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.12, alpha: 1.0),
-                    NSColor(calibratedRed: 0.94, green: 0.15, blue: 0.15, alpha: 1.0)
-                ]
-                : [
-                    NSColor(calibratedRed: 0.80, green: 0.09, blue: 0.09, alpha: 1.0),
-                    NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.10, alpha: 1.0),
-                    NSColor(calibratedRed: 0.80, green: 0.09, blue: 0.09, alpha: 1.0)
-                ]
+                ? (
+                    outer: NSColor(calibratedRed: 0.72, green: 0.04, blue: 0.04, alpha: 0.92),
+                    mid:   NSColor(calibratedRed: 1.00, green: 0.18, blue: 0.06, alpha: 1.00),
+                    core:  NSColor(calibratedRed: 1.00, green: 0.76, blue: 0.32, alpha: 0.96),
+                    glow:  NSColor(calibratedRed: 1.00, green: 0.16, blue: 0.04, alpha: 0.90)
+                )
+                : (
+                    outer: NSColor(calibratedRed: 0.65, green: 0.02, blue: 0.02, alpha: 0.95),
+                    mid:   NSColor(calibratedRed: 0.94, green: 0.12, blue: 0.04, alpha: 1.00),
+                    core:  NSColor(calibratedRed: 1.00, green: 0.64, blue: 0.20, alpha: 0.98),
+                    glow:  NSColor(calibratedRed: 0.92, green: 0.10, blue: 0.02, alpha: 0.80)
+                )
         }
     }
 
@@ -142,28 +146,51 @@ enum MenuBarRenderer {
         return base
     }
 
-    private static func drawAlertLine(width: CGFloat, sidePad: CGFloat, level: AlertLevel, isDarkMenuBar: Bool, pulseBright: Bool) {
-        let colors = level.barGradientColors(isDarkMenuBar: isDarkMenuBar)
-        guard !colors.isEmpty else { return }
+    private static func drawEmberLine(width: CGFloat, sidePad: CGFloat, level: AlertLevel, isDarkMenuBar: Bool) {
+        guard let pal = level.emberPalette(isDarkMenuBar: isDarkMenuBar) else { return }
 
-        let alpha: CGFloat = pulseBright ? 1.0 : (level == .danger ? 0.22 : 0.30)
-        let adjusted = colors.map { $0.withAlphaComponent(alpha) }
-        guard let gradient = NSGradient(colors: adjusted) else { return }
+        let x0 = sidePad
+        let w = max(8.0, width - sidePad * 2)
+        let x1 = x0 + w
+        let midX = x0 + w * 0.5
+        let baseY: CGFloat = 0.2
+        let peakH: CGFloat = (level == .danger) ? 2.8 : 2.4
 
-        let lineRect = NSRect(x: sidePad, y: 0.2, width: max(4, width - sidePad * 2), height: 2.0)
-        let path = NSBezierPath(roundedRect: lineRect, xRadius: 1.0, yRadius: 1.0)
+        let emberPath = NSBezierPath()
+        emberPath.move(to: NSPoint(x: x0, y: baseY + 0.5))
+        emberPath.curve(
+            to: NSPoint(x: midX, y: baseY + peakH),
+            controlPoint1: NSPoint(x: x0 + w * 0.22, y: baseY + peakH * 0.95),
+            controlPoint2: NSPoint(x: x0 + w * 0.36, y: baseY + peakH * 0.65)
+        )
+        emberPath.curve(
+            to: NSPoint(x: x1, y: baseY + 0.5),
+            controlPoint1: NSPoint(x: x0 + w * 0.64, y: baseY + peakH * 0.65),
+            controlPoint2: NSPoint(x: x0 + w * 0.78, y: baseY + peakH * 0.95)
+        )
+        emberPath.curve(
+            to: NSPoint(x: x0, y: baseY + 0.5),
+            controlPoint1: NSPoint(x: x0 + w * 0.75, y: baseY),
+            controlPoint2: NSPoint(x: x0 + w * 0.25, y: baseY)
+        )
+        emberPath.close()
 
-        if pulseBright {
-            NSGraphicsContext.saveGraphicsState()
-            let glow = NSShadow()
-            glow.shadowColor = adjusted[1].withAlphaComponent(0.75)
-            glow.shadowBlurRadius = 2.5
-            glow.shadowOffset = .zero
-            glow.set()
-            gradient.draw(in: path, angle: 0)
-            NSGraphicsContext.restoreGraphicsState()
-        } else {
-            gradient.draw(in: path, angle: 0)
+        NSGraphicsContext.saveGraphicsState()
+        let glow = NSShadow()
+        glow.shadowColor = pal.glow
+        glow.shadowBlurRadius = (level == .danger) ? 3.5 : 2.8
+        glow.shadowOffset = NSSize(width: 0, height: 0.6)
+        glow.set()
+        if let grad = NSGradient(colors: [pal.outer, pal.mid, pal.core, pal.mid, pal.outer]) {
+            grad.draw(in: emberPath, angle: 0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let coreW = w * 0.58
+        let coreRect = NSRect(x: midX - coreW * 0.5, y: baseY + 0.55, width: coreW, height: 0.9)
+        let corePath = NSBezierPath(roundedRect: coreRect, xRadius: 0.45, yRadius: 0.45)
+        if let coreGrad = NSGradient(colors: [pal.mid.withAlphaComponent(0.0), pal.core, pal.mid.withAlphaComponent(0.0)]) {
+            coreGrad.draw(in: corePath, angle: 0)
         }
     }
 
@@ -172,8 +199,7 @@ enum MenuBarRenderer {
         metrics: SystemMetrics,
         fontStyle: AppFontStyle = .system,
         fontScale: AppFontScale = .medium,
-        isDarkMenuBar: Bool = true,
-        pulseBright: Bool = true
+        isDarkMenuBar: Bool = true
     ) -> NSImage {
         let height: CGFloat = 22.0
         let sidePad: CGFloat = 2.5
@@ -236,7 +262,7 @@ enum MenuBarRenderer {
                 labelNS.draw(at: NSPoint(x: sidePad, y: 12.2 + yShift * 0.5), withAttributes: labelAttrs)
                 valueNS.draw(at: NSPoint(x: sidePad, y: 0.4 + yShift), withAttributes: valueAttrs)
                 if level != .normal {
-                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
+                    drawEmberLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar)
                 }
                 return true
             }
@@ -246,7 +272,7 @@ enum MenuBarRenderer {
         case .disk:
             let fLabel = "F:" as NSString
             let uLabel = "U:" as NSString
-            let freeVal = String(format: "%.1f GB", Double(metrics.diskFreeBytes) / 1_000_000_000.0) as NSString
+            let freeVal = String(format: "%.1f GB", Double(metrics.diskPureFreeBytes) / 1_000_000_000.0) as NSString
             let useVal = String(format: "%.1f GB", Double(metrics.diskUsedBytes) / 1_000_000_000.0) as NSString
 
             let labelW = ceil(max(fLabel.size(withAttributes: labelAttrs).width, uLabel.size(withAttributes: labelAttrs).width))
@@ -268,7 +294,7 @@ enum MenuBarRenderer {
                 freeVal.draw(at: NSPoint(x: valX + (valW - wFree), y: topY), withAttributes: compactValueAttrs)
                 useVal.draw(at: NSPoint(x: valX + (valW - wUse), y: botY), withAttributes: compactValueAttrs)
                 if level != .normal {
-                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
+                    drawEmberLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar)
                 }
                 return true
             }
@@ -301,7 +327,7 @@ enum MenuBarRenderer {
                 upVal.draw(at: NSPoint(x: valX + (valW - wUp), y: topY), withAttributes: compactValueAttrs)
                 dnVal.draw(at: NSPoint(x: valX + (valW - wDn), y: botY), withAttributes: compactValueAttrs)
                 if level != .normal {
-                    drawAlertLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar, pulseBright: pulseBright)
+                    drawEmberLine(width: totalW, sidePad: sidePad, level: level, isDarkMenuBar: isDarkMenuBar)
                 }
                 return true
             }

@@ -23,11 +23,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = SystemMonitor()
     private let state = AppState()
     private var timer: Timer?
-    private var pulseTimer: Timer?
-    private var pulseTimerInterval: TimeInterval = 0
-    private var pulseTickCount: Int = 0
-    private var dangerPulseBright: Bool = true
-    private var warningPulseBright: Bool = true
     private let sampleQueue = DispatchQueue(label: "com.ilhamromadhani.mcbar.sample", qos: .utility)
     private var isSamplingMetrics = false
 
@@ -44,22 +39,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 button.imagePosition = .imageOnly
                 (button.cell as? NSButtonCell)?.highlightsBy = []
 
-                let clickView = InstantClickView(frame: button.bounds)
-                clickView.autoresizingMask = [.width, .height]
+                let clickView = InstantClickView()
+                clickView.translatesAutoresizingMaskIntoConstraints = false
                 clickView.onClick = { [weak self] in
                     self?.togglePopover(for: module)
                 }
                 button.addSubview(clickView)
+                NSLayoutConstraint.activate([
+                    clickView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                    clickView.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                    clickView.topAnchor.constraint(equalTo: button.topAnchor),
+                    clickView.bottomAnchor.constraint(equalTo: button.bottomAnchor)
+                ])
             }
             statusItems[module] = item
         }
 
         popover = NSPopover()
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.animates = false
         popover.appearance = nil
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: PopoverView(state: state))
 
         state.onVisibilityChange = { [weak self] in
             self?.syncVisibility()
@@ -72,6 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         state.onScanStorage = { [weak self] in
             self?.runManualStorageScan()
+        }
+        state.onCleanSelected = { [weak self] ids in
+            self?.runSafeClean(ids: ids)
         }
         state.onQuit = {
             NSApp.terminate(nil)
@@ -103,19 +106,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var isRefreshingProcesses = false
     private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
 
     func popoverDidClose(_ notification: Notification) {
         removeOutsideClickMonitor()
         state.topProcesses = []
         state.isSettingsMode = false
         state.showAllProcesses = false
+        state.isConfirmingClean = false
+        if !state.isScanningStorage && !state.isCleaningStorage {
+            popover.contentViewController = nil
+            monitor.trimCaches()
+        }
     }
 
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, self.popover.isShown, !self.state.isScanningStorage else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            guard let self, self.popover.isShown, !self.state.isScanningStorage, !self.state.isCleaningStorage else { return }
             self.popover.performClose(nil)
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, self.popover.isShown, !self.state.isScanningStorage, !self.state.isCleaningStorage else {
+                return event
+            }
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self.popover.performClose(nil)
+                    return nil
+                }
+                return event
+            }
+            let popWin = self.popover.contentViewController?.view.window
+            let isInPopover = (event.window != nil && event.window == popWin)
+            let isInStatusBar = self.statusItems.values.contains { $0.button?.window == event.window }
+            if !isInPopover && !isInStatusBar {
+                self.popover.performClose(nil)
+            }
+            return event
         }
     }
 
@@ -124,63 +152,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
         }
+        if let monitor = localClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localClickMonitor = nil
+        }
     }
 
     private func renderModule(_ module: MenuBarModule, item: NSStatusItem) {
-        let level = AlertLevel.forModule(module, metrics: state.metrics)
-        let bright = (level == .danger) ? dangerPulseBright : warningPulseBright
         let isDark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         item.button?.image = MenuBarRenderer.render(
             module: module,
             metrics: state.metrics,
             fontStyle: state.fontStyle,
             fontScale: state.fontScale,
-            isDarkMenuBar: isDark,
-            pulseBright: bright
+            isDarkMenuBar: isDark
         )
     }
 
     private func redrawMenuBar() {
-        var hasDanger = false
-        var hasWarning = false
-        for (module, item) in statusItems where item.isVisible {
-            let level = AlertLevel.forModule(module, metrics: state.metrics)
-            if level == .danger { hasDanger = true }
-            else if level == .warning { hasWarning = true }
-            renderModule(module, item: item)
-        }
-        syncPulseTimer(hasDanger: hasDanger, hasWarning: hasWarning)
-    }
-
-    private func syncPulseTimer(hasDanger: Bool, hasWarning: Bool) {
-        let needed: TimeInterval = hasDanger ? 0.5 : (hasWarning ? 1.4 : 0)
-        if needed == pulseTimerInterval { return }
-        pulseTimer?.invalidate()
-        pulseTimer = nil
-        pulseTimerInterval = needed
-        pulseTickCount = 0
-        guard needed > 0 else { return }
-
-        let t = Timer.scheduledTimer(withTimeInterval: needed, repeats: true) { [weak self] _ in
-            self?.handlePulseTick()
-        }
-        RunLoop.main.add(t, forMode: .common)
-        pulseTimer = t
-    }
-
-    private func handlePulseTick() {
-        pulseTickCount &+= 1
-        if pulseTimerInterval <= 0.6 {
-            dangerPulseBright.toggle()
-            if pulseTickCount % 3 == 0 {
-                warningPulseBright.toggle()
-            }
-        } else {
-            warningPulseBright.toggle()
-        }
-        for (module, item) in statusItems where item.isVisible {
-            let level = AlertLevel.forModule(module, metrics: state.metrics)
-            if level != .normal {
+        autoreleasepool {
+            for (module, item) in statusItems where item.isVisible {
                 renderModule(module, item: item)
             }
         }
@@ -192,7 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         sampleQueue.async { [weak self] in
             guard let self else { return }
-            let sampled = self.monitor.sample()
+            let sampled = autoreleasepool { self.monitor.sample() }
             DispatchQueue.main.async {
                 self.isSamplingMetrics = false
                 self.state.metrics = sampled
@@ -216,18 +207,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let list: [ProcessUsage]
-            switch module {
-            case .temp, .cpu: list = self.monitor.readTopCPU()
-            case .gpu:        list = self.monitor.readTopGPU()
-            case .ram:        list = self.monitor.readTopRAM()
-            case .disk:       list = self.monitor.readTopDisk()
-            case .net:        list = self.monitor.readTopNetwork()
+            let list: [ProcessUsage] = autoreleasepool {
+                switch module {
+                case .temp, .cpu: return self.monitor.readTopCPU()
+                case .gpu:        return self.monitor.readTopGPU()
+                case .ram:        return self.monitor.readTopRAM()
+                case .disk:       return self.monitor.readTopDisk(forceRefresh: true)
+                case .net:        return self.monitor.readTopNetwork()
+                }
             }
             DispatchQueue.main.async {
                 self.isRefreshingProcesses = false
                 if self.state.activeModule == module {
                     self.state.topProcesses = list
+                    if module == .disk && !self.state.storageScanItems.isEmpty {
+                        let fm = FileManager.default
+                        let homeAppsPrefix = "\(fm.homeDirectoryForCurrentUser.path)/Applications/"
+                        let existingFolders = self.state.storageScanItems.filter { item in
+                            guard let p = item.path,
+                                  !p.hasSuffix(".app"),
+                                  !p.hasPrefix("/Applications/"),
+                                  !p.hasPrefix(homeAppsPrefix) else { return false }
+                            return fm.fileExists(atPath: p)
+                        }
+                        self.state.storageScanItems = (existingFolders + list).sorted { $0.rawValue > $1.rawValue }
+                    }
                     self.state.isLoadingProcesses = false
                 }
             }
@@ -239,19 +243,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard !state.isScanningStorage else { return }
         state.isScanningStorage = true
         state.showAllProcesses = false
-        popover.behavior = .applicationDefined
         let popWin = popover.contentViewController?.view.window
         let prevLevel = popWin?.level ?? .popUpMenu
         popWin?.level = .floating
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let scanned = self.monitor.scanStorageDirectories()
+            let scanned = autoreleasepool { self.monitor.scanStorageDirectories() }
+            let cleanables = autoreleasepool { self.monitor.scanCleanableTargets() }
+            let sysBreakdown = autoreleasepool { self.monitor.readSystemStorageBreakdown() }
             DispatchQueue.main.async {
                 self.state.storageScanItems = scanned
+                self.state.cleanableTargets = cleanables
+                self.state.systemStorageBreakdown = sysBreakdown
+                self.state.selectedCleanIDs = Set(cleanables.filter { $0.defaultSelected }.map { $0.id })
+                self.state.isConfirmingClean = false
                 self.state.isScanningStorage = false
                 self.popover.contentViewController?.view.window?.level = prevLevel
-                self.popover.behavior = .transient
+            }
+        }
+    }
+
+    private func runSafeClean(ids: [String]) {
+        guard !ids.isEmpty, !state.isCleaningStorage else { return }
+        state.isCleaningStorage = true
+        state.isConfirmingClean = false
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            _ = self.monitor.cleanTargets(ids: ids)
+            let updatedCleanables = autoreleasepool { self.monitor.scanCleanableTargets() }
+            let updatedScanned = autoreleasepool { self.monitor.scanStorageDirectories() }
+            let updatedSys = autoreleasepool { self.monitor.readSystemStorageBreakdown() }
+            DispatchQueue.main.async {
+                self.state.cleanableTargets = updatedCleanables
+                self.state.selectedCleanIDs = Set(updatedCleanables.filter { $0.defaultSelected }.map { $0.id })
+                self.state.systemStorageBreakdown = updatedSys
+                if !updatedScanned.isEmpty {
+                    self.state.storageScanItems = updatedScanned
+                }
+                self.state.isCleaningStorage = false
+                self.refreshMetrics()
             }
         }
     }
@@ -271,6 +303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         if popover.isShown {
             popover.performClose(nil)
+        }
+
+        if popover.contentViewController == nil {
+            popover.contentViewController = NSHostingController(rootView: PopoverView(state: state))
         }
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
